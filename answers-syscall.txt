@@ -1,0 +1,13 @@
+1. The trace system call is implemented by:
+   - Adding a tracemask field to struct proc
+   - Implementing sys_trace() to set the mask
+   - Checking the mask in syscall() after each system call
+   - Copying tracemask from parent to child in fork()
+
+2. The tracemask persists across exec() because it is stored in the 
+   kernel's struct proc, not in user memory. exec() replaces the 
+   user memory but keeps the kernel process structure intact.
+
+3. When implementing the argument printing feature, we must use 
+   argstr(), argint(), and argaddr() instead of directly accessing 
+   user pointers to safely copy data from user space to kernel space.

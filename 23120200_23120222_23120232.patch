@@ -1,0 +1,725 @@
+diff --git a/Makefile b/Makefile
+index 74e454f..be99c3d 100644
+--- a/Makefile
++++ b/Makefile
+@@ -194,6 +194,12 @@ UPROGS=\
+ 	$U/_grind\
+ 	$U/_wc\
+ 	$U/_zombie\
++	$U/_trace\
++	$U/_sysinfotest\
++	$U/_pingpong\
++	$U/_primes\
++	$U/_find\
++	$U/_xargs\
+ 
+ 
+ 
+diff --git a/answers-syscall.txt b/answers-syscall.txt
+new file mode 100644
+index 0000000..3e5edf7
+--- /dev/null
++++ b/answers-syscall.txt
+@@ -0,0 +1,13 @@
++1. The trace system call is implemented by:
++   - Adding a tracemask field to struct proc
++   - Implementing sys_trace() to set the mask
++   - Checking the mask in syscall() after each system call
++   - Copying tracemask from parent to child in fork()
++
++2. The tracemask persists across exec() because it is stored in the 
++   kernel's struct proc, not in user memory. exec() replaces the 
++   user memory but keeps the kernel process structure intact.
++
++3. When implementing the argument printing feature, we must use 
++   argstr(), argint(), and argaddr() instead of directly accessing 
++   user pointers to safely copy data from user space to kernel space.
+diff --git a/conf/lab.mk b/conf/lab.mk
+index 278d1a8..05e8b8d 100644
+--- a/conf/lab.mk
++++ b/conf/lab.mk
+@@ -1 +1 @@
+-LAB=syscall
++LAB=util
+diff --git a/kernel/kalloc.c b/kernel/kalloc.c
+index 5247b91..fe077cb 100644
+--- a/kernel/kalloc.c
++++ b/kernel/kalloc.c
+@@ -91,3 +91,19 @@ kalloc(void)
+   return (void*)r;
+ }
+ 
++uint64
++calculateFreeMemory()
++{
++  uint64 freeMemory = 0;
++  struct run *currentRun = kmem.freelist;
++
++  acquire(&kmem.lock);
++  while(currentRun){
++    freeMemory += PGSIZE;
++    currentRun = currentRun->next;
++  }
++  release(&kmem.lock);
++
++  return freeMemory;
++}
++
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 130d9ce..5f95b29 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -296,6 +296,9 @@ fork(void)
+   }
+   np->sz = p->sz;
+ 
++  // copy trace mask from parent to child
++  np->tracemask = p->tracemask;
++
+   // copy saved user registers.
+   *(np->trapframe) = *(p->trapframe);
+ 
+@@ -693,3 +696,35 @@ procdump(void)
+     printf("\n");
+   }
+ }
++
++
++uint64
++calculateNumberProcess()
++{
++  uint64 numProcess = 0; 
++
++  for(struct proc *p = proc; p < &proc[NPROC]; p++) {
++    acquire(&p->lock);
++    if(p->state != UNUSED) {
++      numProcess++;
++    }
++    release(&p->lock);
++  }
++
++  return numProcess;
++}
++
++uint64
++calculateLoadAverage(void)
++{
++    uint64 load = 0;
++
++    for(struct proc *p = proc; p < &proc[NPROC]; p++){
++        acquire(&p->lock);
++        if(p->state == RUNNABLE || p->state == RUNNING)
++            load++;
++        release(&p->lock);
++    }
++
++    return load;
++}
+diff --git a/kernel/proc.h b/kernel/proc.h
+index d021857..89b5eb0 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -104,4 +104,5 @@ struct proc {
+   struct file *ofile[NOFILE];  // Open files
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
++  int tracemask;
+ };
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index ed65409..2e64e97 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -101,6 +101,8 @@ extern uint64 sys_unlink(void);
+ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
++extern uint64 sys_trace(void);
++extern uint64 sys_sysinfo(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -126,8 +128,180 @@ static uint64 (*syscalls[])(void) = {
+ [SYS_link]    sys_link,
+ [SYS_mkdir]   sys_mkdir,
+ [SYS_close]   sys_close,
++[SYS_trace]   sys_trace,
++[SYS_sysinfo] sys_sysinfo,
+ };
+ 
++// An array mapping syscall numbers to their names
++static char *syscalls_name[] = {
++[SYS_fork]    "fork",
++[SYS_exit]    "exit",
++[SYS_wait]    "wait",
++[SYS_pipe]    "pipe",
++[SYS_read]    "read",
++[SYS_kill]    "kill",
++[SYS_exec]    "exec",
++[SYS_fstat]   "fstat",
++[SYS_chdir]   "chdir",
++[SYS_dup]     "dup",
++[SYS_getpid]  "getpid",
++[SYS_sbrk]    "sbrk",
++[SYS_sleep]   "sleep",
++[SYS_uptime]  "uptime",
++[SYS_open]    "open",
++[SYS_write]   "write",
++[SYS_mknod]   "mknod",
++[SYS_unlink]  "unlink",
++[SYS_link]    "link",
++[SYS_mkdir]   "mkdir",
++[SYS_close]   "close",
++[SYS_trace]   "trace",
++};
++
++// Helper function to print syscall arguments
++void
++print_syscall_args(int num)
++{ 
++  switch(num) {
++    case SYS_fork:
++    case SYS_getpid:
++    case SYS_uptime:
++      // No arguments
++      printf("()");
++      break;
++      
++    case SYS_exit:
++    case SYS_sleep:
++    case SYS_kill:
++    case SYS_dup:
++    case SYS_close:
++      // Single integer argument
++      printf("(%d)", (int)argraw(0));
++      break;
++      
++    case SYS_exec:
++    case SYS_chdir:
++    case SYS_unlink:
++      // String argument
++      {
++        char path[128];
++        if(argstr(0, path, sizeof(path)) >= 0)
++          printf("(\"%s\")", path);
++        else
++          printf("(invalid_string)");
++      }
++      break;
++      
++    case SYS_open:
++      // String + flags
++      {
++        char path[128];
++        int flags;
++        if(argstr(0, path, sizeof(path)) >= 0) {
++          argint(1, &flags);
++          printf("(\"%s\", %d)", path, flags);
++        } else {
++          printf("(invalid_string, ...)");
++        }
++      }
++      break;
++      
++    case SYS_read:
++    case SYS_write:
++      // fd, buffer, size
++      {
++        int fd, n;
++        uint64 addr;
++        argint(0, &fd);
++        argaddr(1, &addr);
++        argint(2, &n);
++        printf("(%d, 0x%lx, %d)", fd, addr, n);
++      }
++      break;
++      
++    case SYS_mknod:
++      // String + major + minor
++      {
++        char path[128];
++        int major, minor;
++        if(argstr(0, path, sizeof(path)) >= 0) {
++          argint(1, &major);
++          argint(2, &minor);
++          printf("(\"%s\", %d, %d)", path, major, minor);
++        } else {
++          printf("(invalid_string, ...)");
++        }
++      }
++      break;
++      
++    case SYS_link:
++      // Two strings
++      {
++        char old[128], new[128];
++        if(argstr(0, old, sizeof(old)) >= 0 && 
++           argstr(1, new, sizeof(new)) >= 0)
++          printf("(\"%s\", \"%s\")", old, new);
++        else
++          printf("(invalid_string, ...)");
++      }
++      break;
++      
++    case SYS_mkdir:
++      // String argument
++      {
++        char path[128];
++        if(argstr(0, path, sizeof(path)) >= 0)
++          printf("(\"%s\")", path);
++        else
++          printf("(invalid_string)");
++      }
++      break;
++      
++    case SYS_sbrk:
++      // Integer (size change)
++      printf("(%d)", (int)argraw(0));
++      break;
++      
++    case SYS_pipe:
++      // Pointer to array
++      {
++        uint64 addr;
++        argaddr(0, &addr);
++        printf("(0x%lx)", addr);
++      }
++      break;
++      
++    case SYS_wait:
++      // Pointer to status
++      {
++        uint64 addr;
++        argaddr(0, &addr);
++        printf("(0x%lx)", addr);
++      }
++      break;
++      
++    case SYS_fstat:
++      // fd + pointer
++      {
++        int fd;
++        uint64 addr;
++        argint(0, &fd);
++        argaddr(1, &addr);
++        printf("(%d, 0x%lx)", fd, addr);
++      }
++      break;
++      
++    case SYS_trace:
++      // Integer mask
++      printf("(%d)", (int)argraw(0));
++      break;
++      
++    default:
++      printf("(...)");
++      break;
++  }
++}
++
+ void
+ syscall(void)
+ {
+@@ -135,10 +309,23 @@ syscall(void)
+   struct proc *p = myproc();
+ 
+   num = p->trapframe->a7;
++  //  num = *(int*) 0;
+   if(num > 0 && num < NELEM(syscalls) && syscalls[num]) {
+     // Use num to lookup the system call function for num, call it,
+     // and store its return value in p->trapframe->a0
+     p->trapframe->a0 = syscalls[num]();
++    // printf("trace mask: %d\n", p->tracemask);
++    if ( (1 << num) & p->tracemask ) {
++      // Challenge: print with arguments
++      // printf("%d: syscall %s, args:",
++      //        p->pid, syscalls_name[num]);
++      // print_syscall_args(num);
++      // printf(" -> %d\n", (int)p->trapframe->a0);
++
++      // For passing 'make grade'
++      printf("%d: syscall %s -> %d\n",
++             p->pid, syscalls_name[num], (int)p->trapframe->a0);
++    }
+   } else {
+     printf("%d %s: unknown sys call %d\n",
+             p->pid, p->name, num);
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index bc5f356..0dfedc7 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -20,3 +20,5 @@
+ #define SYS_link   19
+ #define SYS_mkdir  20
+ #define SYS_close  21
++#define SYS_trace  22
++#define SYS_sysinfo 23
+diff --git a/kernel/sysinfo.h b/kernel/sysinfo.h
+index fb878e6..bc2dd31 100644
+--- a/kernel/sysinfo.h
++++ b/kernel/sysinfo.h
+@@ -1,4 +1,5 @@
+ struct sysinfo {
+   uint64 freemem;   // amount of free memory (bytes)
+   uint64 nproc;     // number of process
++  uint64 loadavg;   // load average
+ };
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index 3b4d5bd..35e110d 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -5,6 +5,7 @@
+ #include "memlayout.h"
+ #include "spinlock.h"
+ #include "proc.h"
++#include "sysinfo.h"
+ 
+ uint64
+ sys_exit(void)
+@@ -91,3 +92,36 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
++
++uint64
++sys_trace(void)
++{
++  int mask;
++  argint(0, &mask);
++  myproc()->tracemask = mask;
++  // printf("trace: set mask to %d for pid %d\n", mask, myproc()->pid);
++  return 0;
++}
++
++
++extern uint64 calculateFreeMemory(void);
++extern uint64 calculateNumberProcess(void);
++extern uint64 calculateLoadAverage(void);
++
++uint64
++sys_sysinfo(void)
++{
++  uint64 userInfo;
++  struct sysinfo kernelInfo;
++
++  argaddr(0, &userInfo);
++
++  kernelInfo.nproc = calculateNumberProcess();
++  kernelInfo.freemem = calculateFreeMemory();
++  kernelInfo.loadavg = calculateLoadAverage();
++
++  if(copyout(myproc()->pagetable, userInfo, (char *)&kernelInfo, sizeof(kernelInfo)) < 0)
++    return -1;
++
++  return 0;
++}
+diff --git a/user/find.c b/user/find.c
+new file mode 100644
+index 0000000..5affaf7
+--- /dev/null
++++ b/user/find.c
+@@ -0,0 +1,85 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "kernel/fs.h"
++#include "user/user.h"
++
++char*
++fmtname(char *path)
++{
++    char *p;
++    
++    // Find first character after last slash
++    for(p = path + strlen(path); p >= path && *p != '/'; p--)
++        ;
++    p++;
++    
++    return p;
++}
++
++void
++find(char *path, char *target)
++{
++    char buf[512], *p;
++    int fd;
++    struct dirent de;
++    struct stat st;
++    
++    if((fd = open(path, 0)) < 0){
++        fprintf(2, "find: cannot open %s\n", path);
++        return;
++    }
++    
++    if(fstat(fd, &st) < 0){
++        fprintf(2, "find: cannot stat %s\n", path);
++        close(fd);
++        return;
++    }
++    
++    switch(st.type){
++    case T_FILE:
++        // Check if filename matches
++        if(strcmp(fmtname(path), target) == 0){
++            printf("%s\n", path);
++        }
++        break;
++        
++    case T_DIR:
++        if(strlen(path) + 1 + DIRSIZ + 1 > sizeof buf){
++            fprintf(2, "find: path too long\n");
++            break;
++        }
++        strcpy(buf, path);
++        p = buf + strlen(buf);
++        *p++ = '/';
++        
++        while(read(fd, &de, sizeof(de)) == sizeof(de)){
++            if(de.inum == 0)
++                continue;
++            
++            // Don't recurse into "." and ".."
++            if(strcmp(de.name, ".") == 0 || strcmp(de.name, "..") == 0)
++                continue;
++            
++            memmove(p, de.name, DIRSIZ);
++            p[DIRSIZ] = 0;
++            
++            // Recursively search subdirectory
++            find(buf, target);
++        }
++        break;
++    }
++    
++    close(fd);
++}
++
++int
++main(int argc, char *argv[])
++{
++    if(argc != 3){
++        fprintf(2, "Usage: find <path> <filename>\n");
++        exit(1);
++    }
++    
++    find(argv[1], argv[2]);
++    exit(0);
++}
+diff --git a/user/pingpong.c b/user/pingpong.c
+new file mode 100644
+index 0000000..c873b94
+--- /dev/null
++++ b/user/pingpong.c
+@@ -0,0 +1,39 @@
++#include "kernel/types.h"
++#include "user/user.h"
++
++int
++main(int argc, char *argv[])
++{
++    int p1[2]; // parent -> child
++    int p2[2]; // child -> parent
++
++    pipe(p1);
++    pipe(p2);
++
++    int pid = fork();
++
++    if(pid == 0){
++        // child
++        close(p1[1]);
++        close(p2[0]);
++        char buf[1];
++        read(p1[0], buf, 1);
++        close(p1[0]);
++        printf("%d: received ping\n", getpid());
++        write(p2[1], buf, 1);
++        close(p2[1]);
++        exit(0);
++    } else {
++        // parent
++        close(p1[0]);
++        close(p2[1]);
++        char c = 'p';
++        write(p1[1], &c, 1);
++        close(p1[1]);
++        char buf[1];
++        read(p2[0], buf, 1);
++        close(p2[0]);
++        printf("%d: received pong\n", getpid());
++        exit(0);
++    }
++}
+diff --git a/user/primes.c b/user/primes.c
+new file mode 100644
+index 0000000..fdb0267
+--- /dev/null
++++ b/user/primes.c
+@@ -0,0 +1,69 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++
++void primes(int) __attribute__((noreturn)); 
++
++void primes(int read_fd)
++{
++    int prime, num;
++    int p[2];
++    
++    // Read first number - this is prime
++    if(read(read_fd, &prime, sizeof(prime)) <= 0){
++        close(read_fd);
++        exit(0);
++    }
++    
++    printf("prime %d\n", prime);
++    
++    // Create pipe for next stage
++    pipe(p);
++    
++    if(fork() == 0){
++        // Child: close write end, recursively process
++        close(p[1]);
++        close(read_fd);
++        primes(p[0]);
++        exit(0);
++    }
++    
++    // Parent: filter numbers and pass to child
++    close(p[0]);
++    
++    while(read(read_fd, &num, sizeof(num)) > 0){
++        if(num % prime != 0){
++            write(p[1], &num, sizeof(num));
++        }
++    }
++    
++    close(read_fd);
++    close(p[1]);
++    wait(0);
++    exit(0);
++}
++
++int
++main(int argc, char *argv[])
++{
++    int p[2];
++    pipe(p);
++    
++    if(fork() == 0){
++        close(p[1]);
++        primes(p[0]);
++        exit(0);
++    }
++    
++
++    close(p[0]);
++    
++    for(int i = 2; i <= 280; i++){
++        write(p[1], &i, sizeof(i));
++    }
++    
++    close(p[1]);
++    wait(0);
++    exit(0);
++}
+diff --git a/user/sysinfotest.c b/user/sysinfotest.c
+index a92d10a..bf29bc6 100644
+--- a/user/sysinfotest.c
++++ b/user/sysinfotest.c
+@@ -141,6 +141,16 @@ void testbad() {
+   }
+ }
+ 
++void printSysInfo(){
++    struct sysinfo info;
++
++    sinfo(&info);
++
++    printf("Free memory: %lu bytes\n", info.freemem);
++    printf("Number of processes: %lu\n", info.nproc);
++    printf("Load average: %lu\n", info.loadavg);
++}
++
+ int
+ main(int argc, char *argv[])
+ {
+@@ -149,5 +159,6 @@ main(int argc, char *argv[])
+   testmem();
+   testproc();
+   printf("sysinfotest: OK\n");
++  printSysInfo();
+   exit(0);
+ }
+diff --git a/user/user.h b/user/user.h
+index f16fe27..90a9f0d 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -1,4 +1,5 @@
+ struct stat;
++struct sysinfo;
+ 
+ // system calls
+ int fork(void);
+@@ -22,6 +23,8 @@ int getpid(void);
+ char* sbrk(int);
+ int sleep(int);
+ int uptime(void);
++int trace(int mask);
++int sysinfo(struct sysinfo*);
+ 
+ // ulib.c
+ int stat(const char*, struct stat*);
+diff --git a/user/usys.pl b/user/usys.pl
+index 01e426e..bc109fd 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -36,3 +36,5 @@ entry("getpid");
+ entry("sbrk");
+ entry("sleep");
+ entry("uptime");
++entry("trace");
++entry("sysinfo");
+diff --git a/user/xargs.c b/user/xargs.c
+new file mode 100644
+index 0000000..4b6617f
+--- /dev/null
++++ b/user/xargs.c
+@@ -0,0 +1,37 @@
++#include "kernel/types.h"
++#include "user/user.h"
++#include "kernel/param.h"
++
++int
++main(int argc, char *argv[]){
++    int argStart = 1;
++    if(strcmp(argv[1],"-n") == 0)
++        argStart = 3;
++
++    int newArgc = 0;
++    char *newArgv[MAXARG];
++
++    for(int i = argStart; i < argc; i++){
++        newArgv[newArgc] = malloc(strlen(argv[i]) + 1);
++        strcpy(newArgv[newArgc++], argv[i]);
++    }
++
++    newArgv[newArgc] = malloc(128);
++    char buf;
++    int i =0;
++    while(read(0, &buf, 1)){
++        if(buf == '\n'){
++            newArgv[newArgc][i] = '\0';
++            int pid = fork();
++
++            if(pid == 0)
++                exec(newArgv[0], newArgv);
++            else{
++                i = 0;
++                wait(0);
++            }
++        }else
++            newArgv[newArgc][i++] = buf;
++    }
++    exit(0);
++}
